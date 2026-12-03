@@ -1,4 +1,12 @@
-# Teams Chat Exporter
+# Windows 工作助理：自動巡覽預覽版
+
+此 Fork 新增獨立的 [TeamsCollector 0.2.0](TeamsCollector/README.md)：直接巡覽 Teams 聊天畫面、自動本機匯出，並由 Windows 訊息匣自動匯入，選用 Ollama 本機摘要。載入 `TeamsCollector\extension`，不是下方原版擴充的打包成品；不需要 npm 或原版擴充。首次設定及下載見 [預覽版 Release](https://github.com/nanoflanka-HH/teams-web-chat-exporter/releases/tag/v0.2.0-preview)。
+
+目前以合成 Teams 頁面驗證，真實租用戶版型／模型仍待驗收；點開聊天可能標記已讀，不保證完整一年歷史。此為本機載入／GitHub 預覽發布，**未上架擴充商店**。原版原始碼保留供來源與比較，不代表已核准其所有外連或商店成品。
+
+---
+
+# Teams Chat Exporter（上游說明）
 
 Browser extension for exporting Microsoft Teams web chat data.
 

@@ -37,3 +37,9 @@ debug/
 
 # Vitest coverage reports (generated)
 coverage/
+
+# Local TeamsCollector builds and synthetic verification artifacts
+TeamsCollector/Desktop/bin/
+TeamsCollector/Desktop/obj/
+.workassistant-self-test-*/
+release/

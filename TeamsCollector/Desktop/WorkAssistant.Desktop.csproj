@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+	<OutputType>WinExe</OutputType>
+	<TargetFramework>net10.0-windows</TargetFramework>
+	<UseWindowsForms>true</UseWindowsForms>
+	<ImplicitUsings>enable</ImplicitUsings>
+	<Nullable>enable</Nullable>
+	<TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+	<ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+	<AssemblyName>WorkAssistant.Desktop</AssemblyName>
+	<Version>0.2.0</Version>
+  </PropertyGroup>
+</Project>

@@ -1,0 +1,29 @@
+{
+  "manifest_version": 3,
+  "name": "Work Assistant - Minimal Teams Collector",
+  "version": "0.2.0",
+  "minimum_chrome_version": "120",
+  "description": "Automatic Teams chat screen scanning, local archiving and restricted Microsoft downloads.",
+  "permissions": ["storage", "unlimitedStorage", "downloads", "alarms"],
+  "host_permissions": [
+    "https://teams.microsoft.com/*",
+    "https://teams.cloud.microsoft/*"
+  ],
+  "optional_host_permissions": [
+    "https://*.asm.skype.com/*",
+    "https://*.asyncgw.teams.microsoft.com/*",
+    "https://*.sharepoint.com/*"
+  ],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_popup": "popup.html", "default_title": "Teams Collector" },
+  "content_scripts": [{
+    "matches": ["https://teams.microsoft.com/*", "https://teams.cloud.microsoft/*"],
+    "js": ["policy.js", "session.js", "archive.js", "dom.js", "content.js", "scanner.js"],
+    "run_at": "document_idle",
+    "all_frames": false,
+    "world": "ISOLATED"
+  }],
+  "content_security_policy": {
+    "extension_pages": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'; img-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+  }
+}
