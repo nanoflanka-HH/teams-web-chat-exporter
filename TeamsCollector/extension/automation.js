@@ -50,7 +50,8 @@
       if (tab.status === "complete") {
         try {
           const result = await chrome.tabs.sendMessage(tabId, { type: "PING" }, { frameId: 0 });
-          if (result?.ok && result.data?.version === "0.2.0") return;
+          if (result?.ok && result.data?.version === chrome.runtime.getManifest().version) return;
+          if (!repaired) { repaired = true; await chrome.tabs.reload(tabId); }
         } catch (error) {
           if (!repaired) { repaired = true; await chrome.tabs.reload(tabId); }
           else if (i >= 55) throw new P.Fault("SCANNER_NOT_LOADED_CHECK_SITE_ACCESS");
@@ -77,10 +78,11 @@
   async function runSweep() {
     const cfg = await config();
     if (!cfg.enabled) return;
+    let diagnostics = null;
     try {
       const tabId = await ownedTab();
       await receiver(tabId);
-      await status({ phase: "scanning", error: null });
+      await status({ phase: "scanning", error: null, diagnostics: null });
       await new Promise((resolve, reject) => {
         const port = chrome.tabs.connect(tabId, { name: "dom-sweep", frameId: 0 });
         activePort = port;
@@ -97,7 +99,13 @@
         port.onMessage.addListener(message => {
           renew();
           if (message.type === "DONE") { status({ phase: "waiting", lastSweep: new Date().toISOString(), conversations: message.data?.conversations, errors: message.data?.errors || [], warning: message.data?.warning }).then(() => finish(), finish); return; }
-          if (message.type === "FAILED") { finish(new P.Fault(/^[A-Z0-9_]+$/.test(message.code) ? message.code : "DOM_SCAN_FAILED")); return; }
+          if (message.type === "FAILED") {
+            const keys = ["matchingRows", "semanticRows", "identifiedRows", "trees", "navigation"];
+            if (message.code === "CHAT_LIST_NOT_SUPPORTED" && keys.every(key => Number.isInteger(message.diagnostics?.[key]) && message.diagnostics[key] >= 0 && message.diagnostics[key] <= 100000)) {
+              diagnostics = Object.fromEntries(keys.map(key => [key, message.diagnostics[key]]));
+            }
+            finish(new P.Fault(/^[A-Z0-9_]+$/.test(message.code) ? message.code : "DOM_SCAN_FAILED")); return;
+          }
           if (!["BATCH", "CHECKPOINT"].includes(message.type)) return;
           const task = (async () => {
             if (message.type === "CHECKPOINT") return checkpoint(message.data);
@@ -126,7 +134,7 @@
         await updateConfig(current => ({ ...current, enabled: false }));
         await chrome.alarms.clear(alarmName);
       }
-      if (changed || (await config()).enabled) await status({ phase: "attention", error: code });
+      if (changed || (await config()).enabled) await status({ phase: "attention", error: code, diagnostics });
     }
   }
   async function download(url, filename) {

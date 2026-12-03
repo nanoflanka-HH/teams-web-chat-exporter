@@ -15,6 +15,8 @@ async function main() {
   fs.mkdirSync(path.join(profile, "Default"));
   fs.writeFileSync(path.join(profile, "Default", "Preferences"), JSON.stringify({ download: { default_directory: downloadRoot, prompt_for_download: false, directory_upgrade: true } }));
   const extension = path.resolve(__dirname, "..", "extension");
+  const manifest = JSON.parse(fs.readFileSync(path.join(extension, "manifest.json"), "utf8"));
+  const semanticLayout = process.env.WORKASSISTANT_CHAT_LAYOUT === "semantic";
   const browser = spawn(edge, ["--headless=new", "--no-first-run", "--no-default-browser-check",
     "--disable-background-networking", "--disable-component-update", "--disable-default-apps", "--disable-sync",
     "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost", "--remote-debugging-port=0",
@@ -110,17 +112,65 @@ async function main() {
     assert.equal(await evaluate("getComputedStyle(document.body).backgroundColor"),"rgb(16, 24, 39)");
     assert.equal(await evaluate("getComputedStyle(document.querySelector('.status-dot')).animationName"),"none");
     await screenshot("-automatic");
+    const layoutTarget = await cdp("Target.createTarget", {url:"about:blank"});
+    const layoutSession = (await cdp("Target.attachToTarget", {targetId:layoutTarget.targetId,flatten:true})).sessionId;
+    async function layoutEval(expression) {
+      const result = await cdp("Runtime.evaluate", {expression,awaitPromise:true,returnByValue:true}, layoutSession);
+      assert.equal(result.exceptionDetails,undefined,JSON.stringify(result.exceptionDetails));
+      return result.result.value;
+    }
+    await layoutEval(fs.readFileSync(path.join(extension,"policy.js"),"utf8") + "\nglobalThis.CollectorSession={account:()=> 'synthetic'};\n" + fs.readFileSync(path.join(extension,"dom.js"),"utf8"));
+    const layoutCases = [
+      ['classic', '<button data-tid="chat-list-item" data-conversation-id="19:classic@thread.v2">Synthetic</button>', ['19:classic@thread.v2']],
+      ['prefixed encoded ID', '<div role="tree" aria-label="Chats"><div role="treeitem" id="chat-list-tree-item-19%3Aencoded%40thread.v2">Synthetic</div></div>', ['19:encoded@thread.v2']],
+      ['child item ID', '<div role="list" aria-label="聊天"><div role="listitem"><span data-itemid="19:child@thread.v2">Synthetic</span></div></div>', ['19:child@thread.v2']],
+      ['no ID retained for confirmed click', '<div role="tree" aria-label="Chats"><div role="treeitem" aria-posinset="1">Synthetic</div></div>', [null]],
+      ['hidden rows excluded', '<div hidden><button data-tid="chat-list-item" data-conversation-id="19:hidden@thread.v2">Hidden</button></div>', []],
+      ['unrelated tree excluded', '<div role="tree" aria-label="Settings"><div role="treeitem">Synthetic</div></div>', []],
+      ['external link cannot supply ID', '<div role="tree" aria-label="Chats"><div role="treeitem"><a href="https://untrusted.invalid/19:external@thread.v2">Synthetic</a></div></div>', [null]],
+      ['nested rows deduplicated', '<div data-tid="chat-list-item-container" data-conversation-id="19:one@thread.v2"><button data-tid="chat-list-item" data-chat-id="19:one@thread.v2">Synthetic</button></div>', ['19:one@thread.v2']],
+      ['section is not a conversation', '<div role="tree" aria-label="Chats"><div role="treeitem" aria-expanded="false">Chats</div></div>', []]
+    ];
+    async function setLayout(html) {
+      const frame = (await cdp("Page.getFrameTree",{},layoutSession)).frameTree.frame.id;
+      await cdp("Page.setDocumentContent",{frameId:frame,html:`<!doctype html><html><body>${html}</body></html>`},layoutSession);
+    }
+    for (const [name,html,expected] of layoutCases) {
+      await setLayout(html);
+      assert.deepEqual(await layoutEval("CollectorDom.rows().map(row=>CollectorDom.conversationId(row))"),expected,name);
+    }
+    await setLayout('<div id="late"></div>');
+    assert.equal(await layoutEval(`(async()=>{setTimeout(()=>{const row=document.createElement('button');row.dataset.tid='chat-list-item';row.dataset.chatId='19:late@thread.v2';row.textContent='Synthetic';document.getElementById('late').append(row);},30);return (await CollectorDom.prepare('synthetic',new AbortController().signal)).length;})()`),1);
+    await setLayout('<nav><button aria-label="Chats">One</button><button aria-label="Chats">Two</button></nav>');
+    assert.equal(await layoutEval("(async()=>{try{await CollectorDom.prepare('synthetic',new AbortController().signal);return 'unexpected-success';}catch(error){return error.code;}})()"),"CHAT_NAVIGATION_AMBIGUOUS");
+    await setLayout('<div role="tree" aria-label="Chats"><button aria-expanded="false">Chats</button></div>');
+    assert.equal(await layoutEval("(async()=>{globalThis.layoutClicks=0;document.querySelector('button').onclick=()=>layoutClicks++;const controller=new AbortController();controller.abort();try{await CollectorDom.prepare('synthetic',controller.signal);return 'unexpected-success';}catch(error){return error.code;}})()"),"SCAN_PAUSED");
+    assert.equal(await layoutEval("layoutClicks"),0);
+    await setLayout('<div data-tid="chat-pane"><nav><button aria-label="Chats">Chats</button></nav></div>');
+    assert.equal((await layoutEval("CollectorDom.diagnostics()")).navigation,0,"Message-pane navigation cannot be used as an app command");
+    await setLayout('<div role="tree" aria-label="Chats" style="height:80px;overflow-y:auto"><button role="treeitem" aria-posinset="1">Unconfirmed</button></div><div data-tid="chat-pane" style="height:80px;overflow-y:auto"><div data-tid="chat-pane-item"><div data-tid="chat-pane-message" data-mid="stale"><div data-tid="message-body">Stale conversation</div></div></div></div>');
+    const unconfirmed = await layoutEval(`(async()=>{const original=setTimeout;globalThis.setTimeout=(fn,ms)=>original(fn,Math.min(ms,1));globalThis.CollectorSession.activeConversation=()=> '19:previous@thread.v2';let emitted=0;try{const result=await CollectorDom.sweep({emit:async()=>{emitted++;},checkpoint:async()=>({}),signal:new AbortController().signal});return {emitted,result};}finally{globalThis.setTimeout=original;}})()`);
+    assert.equal(unconfirmed.emitted,0,"Unconfirmed click must not archive the previous conversation under a new title");
+    assert.equal(unconfirmed.result.conversations,0);
+    assert.equal(unconfirmed.result.errors.length,1);
+    assert.equal(unconfirmed.result.errors[0].code,"CHAT_NAVIGATION_NOT_CONFIRMED");
+    await cdp("Target.closeTarget",{targetId:layoutTarget.targetId});
     const teamTarget = await cdp("Target.createTarget",{url:"about:blank"});
     const teamAttached = await cdp("Target.attachToTarget",{targetId:teamTarget.targetId,flatten:true});
     const teamSession = teamAttached.sessionId;
     const fixtureAccount="11111111-1111-1111-1111-111111111111.22222222-2222-2222-2222-222222222222";
     const synthetic = `<!doctype html><html><head><meta charset="utf-8"></head><body>
-      <div id="list" style="height:82px;overflow-y:auto"><div id="rows" style="height:220px;position:relative"></div></div>
+      <nav><button id="chat-entry" aria-label="Chat (Ctrl+2)">Chat</button></nav>
+      <div id="chat-root" role="tree" aria-label="Chats"><button id="section" aria-expanded="false" aria-label="Chats">Chats</button><div id="list" style="height:82px;overflow-y:auto"><div id="rows" style="height:220px;position:relative"></div></div></div>
       <div id="pane" data-tid="chat-pane" style="height:160px;overflow-y:auto"><div id="space" style="height:900px;position:relative"></div></div>
       <script>
-      const account=${JSON.stringify(fixtureAccount)};
+      const account=${JSON.stringify(fixtureAccount)},semanticLayout=${JSON.stringify(semanticLayout)};
       localStorage.setItem('msal.2|'+account+'|login.windows.net|accesstoken|test|realm|https://ic3.teams.office.com/.default|',JSON.stringify({homeAccountId:account,target:'https://ic3.teams.office.com/.default',secret:'synthetic-not-real',expiresOn:'9999999999'}));
       const list=document.getElementById('list'),rows=document.getElementById('rows'),pane=document.getElementById('pane'),space=document.getElementById('space');
+      const root=document.getElementById('chat-root'),section=document.getElementById('section');
+      root.hidden=semanticLayout;list.hidden=semanticLayout;pane.hidden=semanticLayout;section.hidden=!semanticLayout;
+      document.getElementById('chat-entry').onclick=()=>{root.hidden=false;pane.hidden=false;};
+      section.onclick=()=>{section.setAttribute('aria-expanded','true');setTimeout(()=>{list.hidden=false;renderRows();},100);};
       let chat=0;const stampNow=Date.now();
       function renderMessages(){
         const old=pane.scrollTop<500;space.replaceChildren();
@@ -133,7 +183,7 @@ async function main() {
       }
       function select(i){chat=i;const key='tmp.session.'+account.split('.')[0]+'-mainWindowNavHistory';sessionStorage.setItem(key,JSON.stringify([{activeEntities:{mainEntity:{type:'chats',action:'view',id:'19:synthetic'+i+'@thread.v2'}}}]));sessionStorage.setItem(key+'Index',JSON.stringify({windowHistoryIndex:0}));pane.scrollTop=740;renderMessages();renderRows();
 }
-      function renderRows(){rows.replaceChildren();const base=list.scrollTop>60?2:0;for(let i=base;i<base+2;i++){const b=document.createElement('button');b.style.cssText='position:absolute;top:'+(i*52)+'px;height:38px';b.setAttribute('data-tid','chat-list-item');b.setAttribute('data-conversation-id','19:synthetic'+i+'@thread.v2');b.textContent='Synthetic chat '+i;b.onclick=()=>select(i);rows.append(b);}
+      function renderRows(){rows.replaceChildren();const base=list.scrollTop>60?2:0;for(let i=base;i<base+2;i++){const b=document.createElement('button');b.style.cssText='position:absolute;top:'+(i*52)+'px;height:38px';if(semanticLayout){b.setAttribute('role','treeitem');b.setAttribute('aria-posinset',String(i+1));b.setAttribute('aria-selected',String(i===chat));}else{b.setAttribute('data-tid','chat-list-item');b.setAttribute('data-conversation-id','19:synthetic'+i+'@thread.v2');}b.textContent=semanticLayout?'Same display name':'Synthetic chat '+i;b.onclick=()=>select(i);rows.append(b);}
 }
       list.addEventListener('scroll',renderRows);pane.addEventListener('scroll',renderMessages);select(0);
       </script></body></html>`;
@@ -150,7 +200,7 @@ async function main() {
     async function workerEval(expression){const result=await cdp("Runtime.evaluate",{expression,awaitPromise:true,returnByValue:true},workerAttached.sessionId);assert.equal(result.exceptionDetails,undefined,JSON.stringify(result.exceptionDetails));return result.result.value;}
     let tabId;
     for(let i=0;i<60;i++) {
-      tabId=await workerEval("(async()=>{const tabs=await chrome.tabs.query({url:'https://teams.cloud.microsoft/*'});if(!tabs.length)return null;try{const r=await chrome.tabs.sendMessage(tabs[0].id,{type:'PING'},{frameId:0});return r?.data?.version==='0.2.0'?tabs[0].id:null;}catch{return null;}})()");
+      tabId=await workerEval(`(async()=>{const tabs=await chrome.tabs.query({url:'https://teams.cloud.microsoft/*'});if(!tabs.length)return null;try{const r=await chrome.tabs.sendMessage(tabs[0].id,{type:'PING'},{frameId:0});return r?.data?.version===${JSON.stringify(manifest.version)}?tabs[0].id:null;}catch{return null;}})()`);
       if(tabId)break;await wait(100);
     }
     assert.ok(tabId,"Real isolated content scripts failed to load on synthetic Teams page");
@@ -183,7 +233,7 @@ async function main() {
       const check=spawnSync('dotnet',[process.env.WORKASSISTANT_DESKTOP_TEST_DLL,'--self-test','--inbox',inbox],{encoding:'utf8',timeout:30000});
       assert.equal(check.status,0,check.stdout+check.stderr);console.log(check.stdout.trim());
     }
-    console.log("PASS: real Edge content injection, port/ACK, four virtualized chats, eight old/new messages, local JSON exports, pause, CSP, consent, busy controls, dark mode and narrow layouts.");
+    console.log(`PASS: 14 layout/recovery cases; ${semanticLayout ? 'same-name semantic no-ID rows with automatic Chat entry and expansion' : 'classic rows'}; real Edge content injection, port/ACK, four virtualized chats, eight old/new messages, local JSON exports, pause, CSP, consent, busy controls, dark mode and narrow layouts.`);
     await cdp("Browser.close");
   } finally {
     if (socket) socket.close();

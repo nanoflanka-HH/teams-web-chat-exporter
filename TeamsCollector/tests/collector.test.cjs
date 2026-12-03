@@ -7,6 +7,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 const { webcrypto } = require("node:crypto");
 const directory = path.join(__dirname, "..", "extension");
+const manifest = JSON.parse(fs.readFileSync(path.join(directory, "manifest.json"), "utf8"));
 const service = "https://amer.ng.msg.teams.microsoft.com";
 const imageOrigin = "https://us-api.asm.skype.com";
 const account = "11111111-1111-1111-1111-111111111111.22222222-2222-2222-2222-222222222222";
@@ -252,13 +253,13 @@ function contentHarness(response) {
   let listener;
   let tokenCalls = 0;
   const ctx = core({ location: { href: "https://teams.cloud.microsoft/v2/" },
-    chrome: { runtime: { id: "test-extension", onMessage: { addListener: value => { listener = value; } } } },
+    chrome: { runtime: { id: "test-extension", getManifest: () => manifest, onMessage: { addListener: value => { listener = value; } } } },
     CollectorSession: { account: () => account, token: async () => { tokenCalls++; return "synthetic"; } },
     fetch: async () => new Response(JSON.stringify(response), { headers: { "content-type": "application/json" } }) });
   load(ctx, "content.js");
   return { invoke: command => new Promise(resolve => listener(command, { id: "test-extension" }, resolve)), tokenCalls: () => tokenCalls };
 }
 
-test("content answers version ping without reading credentials", async()=>{ const h=contentHarness({}); const r=await h.invoke({type:"PING"}); assert.equal(r.ok,true); assert.equal(r.data.version,"0.2.0"); assert.equal(h.tokenCalls(),0); });
+test("content answers version ping without reading credentials", async()=>{ const h=contentHarness({}); const r=await h.invoke({type:"PING"}); assert.equal(r.ok,true); assert.equal(r.data.version,manifest.version); assert.equal(h.tokenCalls(),0); });
 test("content has no legacy message API command", async()=>{ const h=contentHarness({}); const r=await h.invoke({type:"READ",context:{account}}); assert.equal(r.ok,false); assert.equal(r.code,"UNKNOWN_COMMAND"); assert.equal(h.tokenCalls(),0); });
 test("direct AMS image is refused before attaching IC3 bearer", async()=>{const h=contentHarness({});const r=await h.invoke({type:"DOWNLOAD",context:{account,assetOrigins:[imageOrigin]},url:imageUrl});assert.equal(r.ok,false);assert.equal(r.code,"IMAGE_REGION_NOT_SUPPORTED");assert.equal(h.tokenCalls(),0);});

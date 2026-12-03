@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Work Assistant - Minimal Teams Collector",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "minimum_chrome_version": "120",
   "description": "Automatic Teams chat screen scanning, local archiving and restricted Microsoft downloads.",
   "permissions": ["storage", "unlimitedStorage", "downloads", "alarms"],

@@ -4,7 +4,7 @@ const element = id => document.getElementById(id);
 let state = {};
 let working = false;
 const labels = {
- brand: "WINDOWS 工作助理", title: "Teams 訊息工作台", version: "自動掃描 0.2",
+ brand: "WINDOWS 工作助理", title: "Teams 訊息工作台", version: `自動掃描 ${chrome.runtime.getManifest().version}`,
  privacy: "本機保存 / 不使用雲端 AI", notice: "直接巡覽聊天畫面，不以訊息 API 取訊。開始一次，之後背景接續；可隨時暫停。",
  scanTitle: "自動巡覽聊天清單", saved: "已保存訊息", visited: "上輪巡覽對話", pending: "待匯出／下載",
  start: "開始自動掃描", pause: "暫停掃描", open: "開啟掃描分頁", setup: "首次設定",
@@ -25,7 +25,8 @@ const explanations = {
  MULTIPLE_ACCOUNTS_NOT_SUPPORTED: "請使用只登入單一工作帳號的瀏覽器設定檔。",
  ACCOUNT_CHANGED: "帳號變更，已暫停。請停用並撤銷授權再重新設定；舊資料不刪除。",
  ACCOUNT_OR_CHAT_CHANGED: "帳號或對話在巡覽中變更，已暫停。請勿手動操作專用分頁。",
- CHAT_LIST_NOT_SUPPORTED: "尚未辨識聊天清單。請在掃描分頁開啟聊天；仍失敗則需適配目前 Teams 版型。",
+ CHAT_LIST_NOT_SUPPORTED: "已嘗試等待載入、進入聊天及展開已辨識區段，仍無法辨識清單；不是沒有新訊息。已保留不含聊天內容的版型計數供排查。",
+ CHAT_NAVIGATION_AMBIGUOUS: "出現多個聊天入口，為避免點錯已停止；需適配目前 Teams 導覽。",
  SCANNER_NOT_LOADED_CHECK_SITE_ACCESS: "讀取程式未載入，請檢查擴充的 Teams 網站存取權限。",
  SCANNER_LOAD_TIMEOUT: "掃描分頁載入逾時，請檢查登入與網路。",
  HOST_PERMISSION_REQUIRED: "附件權限不足，請重新開始並允許附件下載。文字仍會保存。",
@@ -65,7 +66,7 @@ function render() {
  element("page").textContent = `${status.lastSweep ? `上輪巡覽：${new Date(status.lastSweep).toLocaleString("zh-TW")}。` : "尚未完成整輪巡覽。"}${status.errors?.length ? ` ${status.errors.length} 個對話失敗：${status.errors.map(error => error.code).join("、")}。` : ""} 僅涵蓋網頁列出的聊天；一年歷史會分輪向前補掃，不保證完整。`;
  if (working) return;
  const code = status.error || status.downloadError;
- if (code) setStatus(`${explanations[code] || "操作未完成，請保留錯誤碼供排查，不代表沒有新訊息。"} [${code}]`,"error");
+  if (code) setStatus(`${explanations[code] || "操作未完成，請保留錯誤碼供排查，不代表沒有新訊息。"} [${code}]${status.diagnostics ? ` 清單列 ${status.diagnostics.matchingRows}／語意列 ${status.diagnostics.semanticRows}／含 ID ${status.diagnostics.identifiedRows}／樹狀清單 ${status.diagnostics.trees}／入口 ${status.diagnostics.navigation}。` : ""}`,"error");
  else if (status.errors?.length) setStatus("部分對話未能讀取，已繼續其他對話，歷史不可視為完整。","error");
  else if (enabled) setStatus(status.phase === "scanning" ? "正在專用分頁直接掃描，關閉這個面板不會停止。" : "背景已啟用，約每分鐘檢查並接續，瀏覽器必須保持開啟。",status.phase === "scanning" ? "busy" : "success");
  else setStatus("首次確認後按開始，之後無須逐次手動取訊。暫停不刪除已保存資料。","idle");

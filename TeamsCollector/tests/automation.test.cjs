@@ -6,6 +6,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 const { webcrypto } = require("node:crypto");
 const directory = path.join(__dirname, "..", "extension");
+const manifest = JSON.parse(fs.readFileSync(path.join(directory, "manifest.json"), "utf8"));
 const account = "11111111-1111-1111-1111-111111111111.22222222-2222-2222-2222-222222222222";
 function batch(text = "Synthetic only") {
   return { schema: 1, account, conversationId: "19:synthetic@thread.v2", title: "Synthetic", scannedAt: "2026-12-03T00:00:00.000Z", warnings: [],
@@ -25,7 +26,7 @@ function harness() {
   let listener;
   const chrome = {
     storage: { local, session },
-    runtime: { id: "test", getURL: name => `chrome-extension://test/${name}`, getManifest: () => ({ host_permissions: [] }), onMessage: { addListener: fn => { listener = fn; } }, onStartup: event("startup"), onInstalled: event("installed") },
+    runtime: { id: "test", getURL: name => `chrome-extension://test/${name}`, getManifest: () => ({ version: manifest.version, host_permissions: [] }), onMessage: { addListener: fn => { listener = fn; } }, onStartup: event("startup"), onInstalled: event("installed") },
     alarms: { create: async (name, options) => { events.alarm = { name, options }; }, clear: async () => true, onAlarm: event("onAlarm") },
     permissions: { contains: async () => false, getAll: async () => ({ origins: [] }), remove: async () => true },
     tabs: { create: async options => { events.tabOptions = options; throw new Error("No real browser in unit test"); } },
@@ -126,18 +127,52 @@ test("interrupted download remains retryable even after source message is dedupl
 });
 function connectedScanner(h) {
   let receive, disconnected;
+  let started;
+  const start = new Promise(resolve => { started = resolve; });
   const replies = [];
   const port = { onMessage: { addListener: fn => { receive = fn; } }, onDisconnect: { addListener: fn => { disconnected = fn; } },
     disconnect: () => disconnected?.(), postMessage: message => {
       replies.push(message);
+      if (message.type === "START") started();
       if (message.type === "ACK" && !message.ok) queueMicrotask(() => receive({ type: "FAILED", code: message.code }));
     } };
   h.chrome.tabs.create = async () => ({ id: 5 });
   h.chrome.tabs.get = async () => ({ id: 5, url: "https://teams.cloud.microsoft/v2/", status: "complete" });
-  h.chrome.tabs.sendMessage = async () => ({ ok: true, data: { version: "0.2.0" } });
+  h.chrome.tabs.sendMessage = async () => ({ ok: true, data: { version: manifest.version } });
   h.chrome.tabs.connect = () => port;
-  return { replies, send: message => receive(message) };
+  return { replies, start, send: message => receive(message) };
 }
+test("old content version reloads the owned tab once before scanning", { timeout: 3000 }, async () => {
+  const h = harness(), scanner = connectedScanner(h);
+  let pings = 0, reloads = 0;
+  h.chrome.tabs.sendMessage = async () => ({ ok: true, data: { version: ++pings === 1 ? "0.2.0" : manifest.version } });
+  h.chrome.tabs.reload = async id => { assert.equal(id, 5); reloads++; };
+  await h.invoke({ type: "AUTO_START", consent: true });
+  await scanner.start;
+  assert.equal(reloads, 1);
+  assert.equal(pings, 2);
+  assert.ok(scanner.replies.some(message => message.type === "START"));
+  await h.invoke({ type: "AUTO_PAUSE" });
+});
+test("unsupported layout diagnostics persist only bounded counters, not page data", async () => {
+  const h = harness(), scanner = connectedScanner(h);
+  await h.invoke({ type: "AUTO_START", consent: true });
+  await until(() => scanner.replies.some(message => message.type === "START"));
+  scanner.send({ type: "FAILED", code: "CHAT_LIST_NOT_SUPPORTED", diagnostics: { matchingRows: 0, semanticRows: 2, identifiedRows: 0, trees: 1, navigation: 1, text: "private-page-content", token: "private-token" } });
+  await until(() => h.local.values.automationStatus?.error === "CHAT_LIST_NOT_SUPPORTED");
+  assert.deepEqual(h.local.values.automationStatus.diagnostics, { matchingRows: 0, semanticRows: 2, identifiedRows: 0, trees: 1, navigation: 1 });
+  assert.doesNotMatch(JSON.stringify(h.local.values), /private-page-content|private-token/);
+  await h.invoke({ type: "AUTO_PAUSE" });
+});
+test("malformed layout diagnostics are discarded without masking the failure", async () => {
+  const h = harness(), scanner = connectedScanner(h);
+  await h.invoke({ type: "AUTO_START", consent: true });
+  await until(() => scanner.replies.some(message => message.type === "START"));
+  scanner.send({ type: "FAILED", code: "CHAT_LIST_NOT_SUPPORTED", diagnostics: { matchingRows: "not-a-counter", semanticRows: 0, identifiedRows: 0, trees: 0, navigation: 0 } });
+  await until(() => h.local.values.automationStatus?.error === "CHAT_LIST_NOT_SUPPORTED");
+  assert.equal(h.local.values.automationStatus.diagnostics, null);
+  await h.invoke({ type: "AUTO_PAUSE" });
+});
 test("pause racing first account lock cannot restore enabled state or stale scanning status", async () => {
   const h = harness(), scanner = connectedScanner(h);
   await h.invoke({ type: "AUTO_START", consent: true });

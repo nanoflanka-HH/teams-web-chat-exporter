@@ -6,7 +6,7 @@
 
   async function execute(command) {
     P.requireValue(P.isTeamsPage(location.href), "OPEN_TEAMS_FIRST");
-    if (command.type === "PING") return { version: "0.2.0" };
+    if (command.type === "PING") return { version: chrome.runtime.getManifest().version };
     const context = command.context;
     P.requireValue(context && CollectorSession.account() === context.account, "ACCOUNT_CHANGED");
     if (command.type === "DOWNLOAD") {

@@ -31,7 +31,12 @@ chrome.runtime.onConnect.addListener(port => {
     if (command.type !== "START" || started) return;
     started = true;
     CollectorDom.sweep({ emit: batch => ask("BATCH", batch), checkpoint: data => ask("CHECKPOINT", data), signal: controller.signal })
-      .then(data => { if (!controller.signal.aborted) port.postMessage({ type: "DONE", data }); }, error => { if (!controller.signal.aborted) port.postMessage({ type: "FAILED", code: error instanceof CollectorPolicy.Fault ? error.code : "DOM_SCAN_FAILED" }); })
+      .then(data => { if (!controller.signal.aborted) port.postMessage({ type: "DONE", data }); }, error => {
+        if (!controller.signal.aborted) {
+          const code = error instanceof CollectorPolicy.Fault ? error.code : "DOM_SCAN_FAILED";
+          port.postMessage({ type: "FAILED", code, ...(code === "CHAT_LIST_NOT_SUPPORTED" ? { diagnostics: CollectorDom.diagnostics() } : {}) });
+        }
+      })
       .finally(() => clearInterval(heartbeat));
   });
 });

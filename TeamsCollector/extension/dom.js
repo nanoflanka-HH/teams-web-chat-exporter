@@ -3,6 +3,9 @@
 (() => {
   const P = CollectorPolicy;
   const rowSelector = '[data-tid="chat-list-item"], [data-tid="chat-list-item-container"], [data-tid="chat-list-tree-item"]';
+  const semanticRowSelector = '[role="treeitem"], [role="listitem"], [role="option"]';
+  const chatNames = new Set(["chat", "chats", "chat and channels", "chats and channels", "聊天", "交談", "聊天與頻道", "聊天和頻道", "交談與頻道"]);
+  const sectionNames = new Set([...chatNames, "favorites", "favourites", "recent", "pinned", "我的最愛", "最愛", "最近", "最近的聊天", "釘選", "已釘選"]);
   const itemSelector = '[data-tid="chat-pane-item"]';
   const messageSelector = '[data-tid="chat-pane-message"][data-mid], [id^="message-body-"][aria-labelledby]';
   const sleep = (ms, signal) => new Promise((resolve, reject) => {
@@ -12,27 +15,93 @@
     signal.addEventListener("abort", abort, { once: true });
   });
   function conversationId(row) {
-    const candidates = [row, ...row.querySelectorAll('[data-conversation-id], [data-chat-id], a[href]')];
+    const candidates = [row, ...row.querySelectorAll('[data-conversation-id], [data-chat-id], [data-itemid], a[href]')];
     for (const node of candidates) {
       for (const name of ["data-conversation-id", "data-chat-id", "data-itemid", "id", "href"]) {
         const raw = node.getAttribute(name);
         if (!raw) continue;
+        if (name === "href") {
+          let url;
+          try { url = new URL(raw, location.href); } catch { continue; }
+          if (url.origin !== location.origin) continue;
+        }
         let decoded;
         try { decoded = decodeURIComponent(raw); } catch { throw new P.Fault("CHAT_ID_NOT_SUPPORTED"); }
-        const match = decoded.match(/(?:^|[\s/_=])(19:[a-z0-9._:@-]+|48:notes)(?=$|[\s/?&#])/i);
+        const match = decoded.match(/(?:^|[\s/_=\-])(19:[a-z0-9._:@-]+|48:notes)(?=$|[\s/?&#])/i);
         if (match && match[1].length <= 512) return match[1];
       }
     }
     return null;
   }
+  function visible(node) {
+    return !node.closest('[hidden], [inert], [aria-hidden="true"]') && node.getBoundingClientRect().height > 0
+      && getComputedStyle(node).visibility !== "hidden";
+  }
+  function nameOf(node) {
+    const labelled = (node.getAttribute("aria-labelledby") || "").split(/\s+/).map(id => document.getElementById(id)?.textContent || "").join(" ").trim();
+    return (node.getAttribute("aria-label") || labelled || node.getAttribute("title") || node.textContent || "")
+      .trim().toLowerCase().replace(/\s+/g, " ").replace(/\s*[（(](?:ctrl|alt|⌘).*$/i, "");
+  }
+  function listRoots() {
+    const known = [...document.querySelectorAll('[data-tid*="chat-list"]')].filter(node => !node.matches(rowSelector) && !node.closest('[data-tid="chat-pane"]'));
+    const labelled = [...document.querySelectorAll('[role="tree"], [role="list"], [role="listbox"]')].filter(node => chatNames.has(nameOf(node)));
+    return [...new Set([...known, ...labelled])].filter(visible);
+  }
   function rows() {
     const seen = new Set();
-    return [...document.querySelectorAll(rowSelector)].filter(row => {
+    const candidates = [...new Set([...document.querySelectorAll(rowSelector), ...listRoots().flatMap(root => [...root.querySelectorAll(semanticRowSelector)])])];
+    const result = [];
+    for (const row of candidates) {
+      if (!visible(row) || row.hasAttribute("aria-expanded") || row.closest('[data-tid="chat-pane"]')
+        || result.some(parent => parent.contains(row))) continue;
       const id = conversationId(row);
-      if (!id || seen.has(id)) return false;
-      seen.add(id);
-      return true;
-    });
+      if (id && seen.has(id)) continue;
+      if (id) seen.add(id);
+      result.push(row);
+    }
+    return result;
+  }
+  function navigationButtons() {
+    return [...document.querySelectorAll('nav button, nav [role="button"], nav a[href], [role="navigation"] button, [role="navigation"] [role="button"], [role="navigation"] a[href], [data-tid="app-bar"] button, [data-tid="app-bar"] [role="button"], [data-tid="app-bar-chat"]')]
+      .filter(node => visible(node) && !node.disabled && node.getAttribute("aria-disabled") !== "true"
+        && !node.closest('[data-tid="chat-pane"]') && chatNames.has(nameOf(node)))
+      .filter(node => !node.matches('a[href]') || new URL(node.getAttribute("href"), location.href).origin === location.origin);
+  }
+  async function prepare(account, signal) {
+    let navigated = false;
+    const expanded = new Set();
+    for (let attempt = 0; attempt < 40; attempt++) {
+      P.requireValue(!signal.aborted, "SCAN_PAUSED");
+      P.requireValue(CollectorSession.account() === account, "ACCOUNT_CHANGED");
+      const section = listRoots().flatMap(root => [...root.querySelectorAll('[aria-expanded="false"]')])
+        .find(node => visible(node) && sectionNames.has(nameOf(node)) && !expanded.has(nameOf(node)));
+      if (section && expanded.size < 10) {
+        expanded.add(nameOf(section)); section.click();
+      } else {
+        const found = rows();
+        if (found.length) return found;
+        if (!navigated && attempt >= 2) {
+          const buttons = navigationButtons();
+          P.requireValue(buttons.length <= 1, "CHAT_NAVIGATION_AMBIGUOUS");
+          if (buttons.length) { buttons[0].click(); navigated = true; }
+        }
+      }
+      await sleep(500, signal);
+    }
+    throw new P.Fault("CHAT_LIST_NOT_SUPPORTED");
+  }
+  function diagnostics() {
+    const found = rows();
+    return { matchingRows: document.querySelectorAll(rowSelector).length, semanticRows: listRoots().reduce((count, root) => count + root.querySelectorAll(semanticRowSelector).length, 0),
+      identifiedRows: found.filter(row => conversationId(row)).length, trees: document.querySelectorAll('[role="tree"]').length, navigation: navigationButtons().length };
+  }
+  function rowKey(row) {
+    const id = conversationId(row);
+    if (id) return `conversation:${id}`;
+    const key = row.id || row.getAttribute("data-itemid") || row.getAttribute("aria-posinset");
+    if (key) return `row:${key}`;
+    const list = scroller(row);
+    return `position:${Math.round(row.getBoundingClientRect().top - list.getBoundingClientRect().top + list.scrollTop)}:${nameOf(row)}`;
   }
   function scroller(node) {
     for (let parent = node?.parentElement; parent; parent = parent.parentElement) {
@@ -85,37 +154,38 @@
     return result;
   }
   function signature() { return items().map(item => item.getAttribute("data-mid") || item.querySelector("[data-mid]")?.getAttribute("data-mid") || item.id).join("|"); }
-  async function waitForChat(id, account, before, wasCurrent, signal) {
+  async function waitForChat(id, account, before, previous, wasCurrent, signal) {
     for (let i = 0; i < 40; i++) {
       await sleep(300, signal);
       P.requireValue(CollectorSession.account() === account, "ACCOUNT_CHANGED");
       let active;
       try { active = CollectorSession.activeConversation(account); }
       catch (error) { if (!(error instanceof P.Fault) || !["OPEN_A_CHAT_FIRST", "CHAT_TYPE_NOT_SUPPORTED"].includes(error.code)) throw error; }
-      if (active === id && !document.querySelector('[data-tid="chat-pane"] [aria-busy="true"]')
+      if (active && (!id || active === id) && (id || wasCurrent || active !== previous)
+        && !document.querySelector('[data-tid="chat-pane"] [aria-busy="true"]')
         && (wasCurrent || signature() !== before)) {
         await sleep(700, signal);
-        if (CollectorSession.activeConversation(account) === id && items().length) return;
+        if (CollectorSession.activeConversation(account) === active && items().length) return active;
       }
     }
     throw new P.Fault("CHAT_NAVIGATION_NOT_CONFIRMED");
   }
   async function sweep({ emit, checkpoint, signal }) {
     const account = CollectorSession.account();
-    const firstRows = rows();
-    P.requireValue(firstRows.length, "CHAT_LIST_NOT_SUPPORTED");
+    const firstRows = await prepare(account, signal);
     let list = scroller(firstRows[0]);
     list.scrollTop = 0;
     await sleep(500, signal);
     const visited = new Set();
+    const attempted = new Set();
     const errors = [];
     let stagnant = 0;
     for (let page = 0; page < 500; page++) {
       P.requireValue(CollectorSession.account() === account, "ACCOUNT_CHANGED");
       let processed = 0;
-      for (let row; (row = rows().find(candidate => !visited.has(conversationId(candidate)))); ) {
-        const id = conversationId(row);
-        visited.add(id);
+      for (let row; (row = rows().find(candidate => !visited.has(conversationId(candidate)) && !attempted.has(rowKey(candidate)))); ) {
+        let id = conversationId(row);
+        attempted.add(rowKey(row));
         processed++;
         try {
         const title = (row.querySelector('[data-tid="chat-title"]')?.textContent || row.getAttribute("aria-label") || row.textContent || id).trim().slice(0, 1024);
@@ -123,8 +193,12 @@
         let current = null;
         try { current = CollectorSession.activeConversation(account); }
         catch (error) { if (!(error instanceof P.Fault) || !["OPEN_A_CHAT_FIRST", "CHAT_TYPE_NOT_SUPPORTED"].includes(error.code)) throw error; }
+        const selected = row.matches('[aria-selected="true"], [aria-current="page"], [aria-current="true"]');
+        P.requireValue(!signal.aborted, "SCAN_PAUSED");
         row.click();
-        await waitForChat(id, account, before, current === id, signal);
+        id = await waitForChat(id, account, before, current, id ? current === id : selected, signal);
+        if (visited.has(id)) continue;
+        visited.add(id);
         P.requireValue(items().length, "EMPTY_OR_UNSUPPORTED_MESSAGE_LAYOUT");
         let pane = scroller(items()[0]);
         pane.scrollTop = pane.scrollHeight;
@@ -159,7 +233,7 @@
           errors.push({ conversationId: id, code: error.code });
         }
       }
-      list = scroller(rows()[0]);
+      list = scroller((await prepare(account, signal))[0]);
       if (!processed && list.scrollTop + list.clientHeight >= list.scrollHeight - 2) stagnant++;
       else stagnant = 0;
       if (stagnant >= 3) return { conversations: visited.size, errors, warning: "DOM_LIST_END_NOT_ALL_ACCOUNT_HISTORY" };
@@ -169,5 +243,5 @@
     }
     throw new P.Fault("CHAT_LIST_SCAN_LIMIT");
   }
-  Object.defineProperty(globalThis, "CollectorDom", { value: Object.freeze({ conversationId, rows, messages, sweep }) });
+  Object.defineProperty(globalThis, "CollectorDom", { value: Object.freeze({ conversationId, rows, messages, prepare, diagnostics, sweep }) });
 })();
