@@ -119,7 +119,7 @@ async function main() {
       assert.equal(result.exceptionDetails,undefined,JSON.stringify(result.exceptionDetails));
       return result.result.value;
     }
-    await layoutEval(fs.readFileSync(path.join(extension,"policy.js"),"utf8") + "\nglobalThis.CollectorSession={account:()=> 'synthetic'};\n" + fs.readFileSync(path.join(extension,"dom.js"),"utf8"));
+    await layoutEval(fs.readFileSync(path.join(extension,"policy.js"),"utf8") + "\n" + fs.readFileSync(path.join(extension,"diagnostics.js"),"utf8") + "\nglobalThis.CollectorSession={account:()=> 'synthetic'};\n" + fs.readFileSync(path.join(extension,"dom.js"),"utf8"));
     const layoutCases = [
       ['classic', '<button data-tid="chat-list-item" data-conversation-id="19:classic@thread.v2">Synthetic</button>', ['19:classic@thread.v2']],
       ['prefixed encoded ID', '<div role="tree" aria-label="Chats"><div role="treeitem" id="chat-list-tree-item-19%3Aencoded%40thread.v2">Synthetic</div></div>', ['19:encoded@thread.v2']],
@@ -154,6 +154,21 @@ async function main() {
     assert.equal(unconfirmed.result.conversations,0);
     assert.equal(unconfirmed.result.errors.length,1);
     assert.equal(unconfirmed.result.errors[0].code,"CHAT_NAVIGATION_NOT_CONFIRMED");
+    await setLayout('<nav role="navigation"><button aria-label="Chats">private-name</button></nav><div role="tree" aria-label="Chats" id="private-id" data-tid="private-token"><button role="treeitem" data-chat-id="19:private@thread.v2">private-chat</button></div>' + '<div role="list" aria-label="private-label">private-body</div>'.repeat(15));
+    const inspection = await layoutEval(`(()=>{globalThis.layoutClicks=0;for(const button of document.querySelectorAll('button'))button.onclick=()=>layoutClicks++;globalThis.fetch=()=>{throw Error('Network must not be used');};CollectorSession.token=CollectorSession.discover=()=>{throw Error('Credentials must not be used');};return CollectorDom.probe();})()`);
+    assert.equal(inspection.session,null); assert.equal(inspection.conversation,null);
+    assert.equal(inspection.truncated,true); assert.equal(inspection.samples.length,12);
+    assert.equal(inspection.counts.semanticRows,1); assert.equal(inspection.counts.identifiedRows,1);
+    assert.doesNotMatch(JSON.stringify(inspection),/private-|19:private/);
+    assert.equal(await layoutEval("layoutClicks"),0);
+    const signedOut = await layoutEval("(()=>{const original=CollectorSession.account;try{CollectorSession.account=()=>{throw new CollectorPolicy.Fault('SIGN_IN_REQUIRED');};return CollectorDom.probe();}finally{CollectorSession.account=original;}})()");
+    assert.equal(signedOut.session,"SIGN_IN_REQUIRED"); assert.equal(signedOut.conversation,"NOT_CHECKED");
+    await setLayout('<div role="tree" aria-label="Chats"><button role="treeitem" id="chat-list-tree-item-%E0%A4%A-private">private-chat</button></div>');
+    const malformed = await layoutEval("CollectorDom.probe()");
+    assert.equal(malformed.rowError,"CHAT_ID_NOT_SUPPORTED"); assert.doesNotMatch(JSON.stringify(malformed),/private/);
+    await setLayout('<div role="tree" aria-label="Chats" style="height:80px;overflow-y:auto"><button role="treeitem" data-chat-id="19:previous@thread.v2">private-chat</button></div><div data-tid="chat-pane">Unsupported message structure</div>');
+    const missingMessages = await layoutEval(`(async()=>{const original=setTimeout;globalThis.setTimeout=(fn,ms)=>original(fn,Math.min(ms,1));let emitted=0;try{const result=await CollectorDom.sweep({emit:async()=>{emitted++;},checkpoint:async()=>({}),signal:new AbortController().signal});return {emitted,result};}finally{globalThis.setTimeout=original;}})()`);
+    assert.equal(missingMessages.emitted,0); assert.equal(missingMessages.result.errors[0].code,"EMPTY_OR_UNSUPPORTED_MESSAGE_LAYOUT");
     await cdp("Target.closeTarget",{targetId:layoutTarget.targetId});
     const teamTarget = await cdp("Target.createTarget",{url:"about:blank"});
     const teamAttached = await cdp("Target.attachToTarget",{targetId:teamTarget.targetId,flatten:true});
@@ -217,6 +232,11 @@ async function main() {
     assert.deepEqual(scan.data.status.errors,[]);
     assert.equal(scan.data.stats.messages,8,"Every virtualized chat and old/new message must be saved");
     assert.equal(scan.data.pending,0);
+    assert.equal(scan.data.status.run.navigated,4); assert.equal(scan.data.status.run.completed,4);
+    assert.equal(scan.data.status.run.messages,8); assert.equal(scan.data.status.run.changed,8);
+    assert.equal(scan.data.status.run.timestampWarnings,1); assert.equal(scan.data.status.run.authorWarnings,0);
+    assert.ok(scan.data.status.run.historySteps>0); assert.equal(scan.data.status.run.stage,"COMPLETE");
+    assert.equal(scan.data.status.confirmedTextExports,8); assert.ok(scan.data.status.lastExportAt);
     assert.equal(failures.length,0);
     const inbox=path.join(downloadRoot,"WorkAssistant","Inbox");
     assert.ok(fs.existsSync(inbox), `Download directory missing; confirmed export: ${scan.data.status.exportPath}`);
@@ -228,12 +248,29 @@ async function main() {
     assert.equal(await evaluate("document.querySelectorAll('img,iframe,video,audio').length"),0);
     assert.equal((await evaluate("chrome.runtime.sendMessage({type:'AUTO_PAUSE'})")).ok,true);
     assert.equal((await evaluate("chrome.runtime.sendMessage({type:'AUTO_STATE'})")).data.config.enabled,false);
+    await evaluate("document.getElementById('diagnose').click()");
+    for(let i=0;i<80;i++) { if(await evaluate("!working && Boolean(state.status?.inspection)"))break; await wait(100); }
+    const live = await evaluate("state.status.inspection");
+    assert.equal(live.error,null); assert.equal(live.snapshot.session,null); assert.equal(live.snapshot.conversation,null);
+    assert.equal(live.snapshot.layout.messageBodies,1);
+    assert.match(await evaluate("document.getElementById('run-evidence').textContent"),/讀取 8 則／新增或變更 8 則/);
+    await evaluate("document.getElementById('report').click()");
+    for(let i=0;i<100;i++) { if(await evaluate("!working && document.getElementById('report-result').textContent.includes('驗收報告已下載')"))break; await wait(100); }
+    assert.match(await evaluate("document.getElementById('report-result').textContent"),/驗收報告已下載/);
+    const reportPath=path.join(downloadRoot,"WorkAssistant","Diagnostics","teams-acceptance.json");
+    const reportText=fs.readFileSync(reportPath,"utf8"),report=JSON.parse(reportText);
+    assert.equal(report.type,"workassistant-acceptance"); assert.equal(report.version,manifest.version);
+    assert.equal(report.run.messages,8); assert.equal(report.archive.confirmedTextExports,8);
+    assert.equal(report.enabled,false); assert.equal(report.desktopImport,"NOT_OBSERVED_BY_EXTENSION");
+    assert.equal(report.contentAccuracy,"REQUIRES_LOCAL_HUMAN_CHECK"); assert.equal(report.historyCompleteness,"NOT_PROVEN");
+    assert.doesNotMatch(reportText,/Synthetic|synthetic|11111111|22222222|https:|thread\.v2|downloads|profile/);
+    assert.equal(fs.readdirSync(inbox,{recursive:true}).filter(name=>name.endsWith('.json')).length,8,"Diagnostic report must not enter desktop Inbox");
     if(process.env.WORKASSISTANT_DESKTOP_TEST_DLL){
       const {spawnSync}=require('node:child_process');
       const check=spawnSync('dotnet',[process.env.WORKASSISTANT_DESKTOP_TEST_DLL,'--self-test','--inbox',inbox],{encoding:'utf8',timeout:30000});
       assert.equal(check.status,0,check.stdout+check.stderr);console.log(check.stdout.trim());
     }
-    console.log(`PASS: 14 layout/recovery cases; ${semanticLayout ? 'same-name semantic no-ID rows with automatic Chat entry and expansion' : 'classic rows'}; real Edge content injection, port/ACK, four virtualized chats, eight old/new messages, local JSON exports, pause, CSP, consent, busy controls, dark mode and narrow layouts.`);
+    console.log(`PASS: 18 layout/recovery/diagnostic cases; ${semanticLayout ? 'same-name semantic no-ID rows with automatic Chat entry and expansion' : 'classic rows'}; real Edge content injection, progress/ACK evidence, four virtualized chats, eight old/new messages, local JSON exports, read-only diagnosis, sanitized report download outside Inbox, pause, CSP, consent, busy controls, dark mode and narrow layouts.`);
     await cdp("Browser.close");
   } finally {
     if (socket) socket.close();

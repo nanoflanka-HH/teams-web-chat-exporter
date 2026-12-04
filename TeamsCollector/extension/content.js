@@ -7,6 +7,7 @@
   async function execute(command) {
     P.requireValue(P.isTeamsPage(location.href), "OPEN_TEAMS_FIRST");
     if (command.type === "PING") return { version: chrome.runtime.getManifest().version };
+    if (command.type === "DIAGNOSE") return { version: chrome.runtime.getManifest().version, snapshot: CollectorDom.probe() };
     const context = command.context;
     P.requireValue(context && CollectorSession.account() === context.account, "ACCOUNT_CHANGED");
     if (command.type === "DOWNLOAD") {
@@ -29,11 +30,12 @@
 
   chrome.runtime.onMessage.addListener((command, sender, respond) => {
     if (sender.id !== chrome.runtime.id) return false;
-    if (busy) { respond({ ok: false, code: "BUSY" }); return false; }
-    busy = true;
+    const readOnly = ["PING", "DIAGNOSE"].includes(command.type);
+    if (busy && !readOnly) { respond({ ok: false, code: "BUSY" }); return false; }
+    if (!readOnly) busy = true;
     execute(command).then(data => respond({ ok: true, data }), error => {
       respond({ ok: false, code: error instanceof P.Fault ? error.code : "INTERNAL_ERROR" });
-    }).finally(() => { busy = false; });
+    }).finally(() => { if (!readOnly) busy = false; });
     return true;
   });
 })();

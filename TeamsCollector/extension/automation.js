@@ -23,7 +23,7 @@
   function status(update) {
     const result = statusQueue.then(async () => {
       const { automationStatus = {} } = await chrome.storage.local.get("automationStatus");
-      await chrome.storage.local.set({ automationStatus: { ...automationStatus, ...update, updatedAt: new Date().toISOString() } });
+      await chrome.storage.local.set({ automationStatus: { ...automationStatus, ...(typeof update === "function" ? update(automationStatus) : update), updatedAt: new Date().toISOString() } });
     });
     statusQueue = result.catch(() => {});
     return result;
@@ -75,11 +75,55 @@
     if (!scanTask) scanTask = runSweep().finally(() => { scanTask = null; });
     return scanTask;
   }
+  async function diagnose() {
+    const capturedAt = new Date().toISOString();
+    let result;
+    try {
+      const { scannerTab } = await chrome.storage.session.get("scannerTab");
+      P.requireValue(Number.isInteger(scannerTab), "SCANNER_TAB_NOT_OPEN");
+      let tab;
+      try { tab = await chrome.tabs.get(scannerTab); }
+      catch { throw new P.Fault("SCANNER_TAB_NOT_OPEN"); }
+      P.requireValue(P.isTeamsPage(tab.url || tab.pendingUrl), "SIGN_IN_IN_SCANNER_TAB");
+      let reply, timer;
+      try {
+        reply = await Promise.race([chrome.tabs.sendMessage(scannerTab, { type: "DIAGNOSE" }, { frameId: 0 }),
+          new Promise((_, reject) => { timer = setTimeout(() => reject(new P.Fault("SCANNER_NOT_LOADED_CHECK_SITE_ACCESS")), 5000); })]);
+      } catch (error) {
+        if (error instanceof P.Fault) throw error;
+        throw new P.Fault("SCANNER_NOT_LOADED_CHECK_SITE_ACCESS");
+      } finally { clearTimeout(timer); }
+      P.requireValue(reply?.ok, reply?.code || "BROWSER_OPERATION_FAILED");
+      P.requireValue(reply.data?.version === chrome.runtime.getManifest().version, "SCANNER_VERSION_MISMATCH");
+      result = { capturedAt, error: null, snapshot: CollectorDiagnostics.snapshot(reply.data.snapshot) };
+    } catch (error) {
+      result = { capturedAt, error: CollectorDiagnostics.code(errorCode(error)), snapshot: null };
+    }
+    await status({ inspection: result });
+    return result;
+  }
+  async function report() {
+    const data = await state();
+    const D = CollectorDiagnostics;
+    const inspection = data.status.inspection;
+    const output = { schema: 1, type: "workassistant-acceptance", version: chrome.runtime.getManifest().version, generatedAt: new Date().toISOString(),
+      enabled: data.config.enabled === true, run: D.run(data.status.run), error: D.code(data.status.error), downloadError: D.code(data.status.downloadError),
+      failureCodes: [...new Set((data.status.errors || []).map(error => D.code(error.code)))],
+      archive: { messages: D.count(data.stats.messages), changes: D.count(data.stats.changes), pendingJobs: D.count(data.pending),
+        confirmedTextExports: D.count(data.status.confirmedTextExports || 0), lastExportAt: D.time(data.status.lastExportAt) },
+      inspection: inspection ? { capturedAt: D.time(inspection.capturedAt), error: D.code(inspection.error), snapshot: inspection.snapshot ? D.snapshot(inspection.snapshot) : null } : null,
+      desktopImport: "NOT_OBSERVED_BY_EXTENSION", contentAccuracy: "REQUIRES_LOCAL_HUMAN_CHECK", historyCompleteness: "NOT_PROVEN" };
+    const path = await download(jsonUrl(output), "WorkAssistant/Diagnostics/teams-acceptance.json");
+    return { exported: true, path };
+  }
   async function runSweep() {
     const cfg = await config();
     if (!cfg.enabled) return;
     let diagnostics = null;
+    let run = { startedAt: new Date().toISOString(), finishedAt: null, stage: "PAGE", ...Object.fromEntries(CollectorDiagnostics.runKeys.map(key => [key, 0])) };
+    async function evidence(change) { run = { ...run, ...change }; await status({ run }); }
     try {
+      await status({ phase: "connecting", error: null, diagnostics: null, inspection: null, currentTitle: null, errors: [], run });
       const tabId = await ownedTab();
       await receiver(tabId);
       await status({ phase: "scanning", error: null, diagnostics: null });
@@ -98,7 +142,10 @@
         port.onDisconnect.addListener(() => finish(new P.Fault("SCANNER_DISCONNECTED")));
         port.onMessage.addListener(message => {
           renew();
-          if (message.type === "DONE") { status({ phase: "waiting", lastSweep: new Date().toISOString(), conversations: message.data?.conversations, errors: message.data?.errors || [], warning: message.data?.warning }).then(() => finish(), finish); return; }
+          if (message.type === "DONE") {
+            run = { ...run, stage: "COMPLETE", finishedAt: new Date().toISOString(), failures: (message.data?.errors || []).length };
+            status({ phase: "waiting", run, lastSweep: run.finishedAt, conversations: message.data?.conversations, errors: message.data?.errors || [], warning: message.data?.warning }).then(() => finish(), finish); return;
+          }
           if (message.type === "FAILED") {
             const keys = ["matchingRows", "semanticRows", "identifiedRows", "trees", "navigation"];
             if (message.code === "CHAT_LIST_NOT_SUPPORTED" && keys.every(key => Number.isInteger(message.diagnostics?.[key]) && message.diagnostics[key] >= 0 && message.diagnostics[key] <= 100000)) {
@@ -106,8 +153,21 @@
             }
             finish(new P.Fault(/^[A-Z0-9_]+$/.test(message.code) ? message.code : "DOM_SCAN_FAILED")); return;
           }
-          if (!["BATCH", "CHECKPOINT"].includes(message.type)) return;
+          if (!["BATCH", "CHECKPOINT", "PROGRESS"].includes(message.type)) return;
           const task = (async () => {
+            if (message.type === "PROGRESS") {
+              const { account, stage } = message.data || {};
+              P.requireValue(["SESSION", "LIST", "NAVIGATION", "HISTORY", "CHAT_COMPLETE"].includes(stage), "INVALID_SCAN_BATCH");
+              await updateConfig(current => {
+                P.requireValue(current.enabled, "SCAN_PAUSED");
+                P.requireValue(typeof account === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(account), "INVALID_SCAN_ACCOUNT");
+                P.requireValue(!current.account || current.account === account, "ACCOUNT_CHANGED");
+                return { ...current, account };
+              });
+              const counter = { NAVIGATION: "navigated", HISTORY: "historySteps", CHAT_COMPLETE: "completed" }[stage];
+              await evidence({ stage, ...(counter ? { [counter]: run[counter] + 1 } : {}) });
+              return null;
+            }
             if (message.type === "CHECKPOINT") return checkpoint(message.data);
             const batch = CollectorArchive.validate(message.data);
             await updateConfig(current => {
@@ -116,6 +176,9 @@
               return { ...current, account: batch.account };
             });
             const saved = await CollectorArchive.save(batch);
+            await evidence({ stage: "MESSAGES", batches: run.batches + 1, messages: run.messages + batch.messages.length, changed: run.changed + saved.changed,
+              timestampWarnings: run.timestampWarnings + batch.messages.filter(item => item.warnings.includes("TIMESTAMP_NOT_ISO")).length,
+              authorWarnings: run.authorWarnings + batch.messages.filter(item => item.warnings.includes("AUTHOR_NOT_IN_DOM")).length });
             if ((await config()).enabled) await status({ currentTitle: batch.title, phase: "scanning", lastScan: batch.scannedAt });
             void drain().catch(error => status({ downloadError: errorCode(error) }));
             return saved;
@@ -127,6 +190,7 @@
         });
         port.postMessage({ type: "START" });
       });
+      if (run.failures) await diagnose();
     } catch (error) {
       const code = errorCode(error);
       const changed = ["ACCOUNT_CHANGED", "ACCOUNT_OR_CHAT_CHANGED"].includes(code);
@@ -134,7 +198,11 @@
         await updateConfig(current => ({ ...current, enabled: false }));
         await chrome.alarms.clear(alarmName);
       }
-      if (changed || (await config()).enabled) await status({ phase: "attention", error: code, diagnostics });
+      if (changed || (await config()).enabled) {
+        await evidence({ finishedAt: new Date().toISOString(), failures: run.failures + 1 });
+        await status({ phase: "attention", error: code, diagnostics });
+        await diagnose();
+      }
     }
   }
   async function download(url, filename) {
@@ -171,7 +239,7 @@
           if (!job.exported) {
             job.exported = await download(jsonUrl(job.batch), `WorkAssistant/Inbox/${job.conversation}/${job.job}.json`);
             await chrome.storage.local.set({ [key]: job });
-            await status({ exportPath: job.exported });
+            await status(previous => ({ exportPath: job.exported, lastExportAt: new Date().toISOString(), confirmedTextExports: (previous.confirmedTextExports || 0) + 1 }));
           }
           if (textOnly) continue;
           const cfg = await config();
@@ -262,5 +330,5 @@
   chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === alarmName) void resume().catch(error => status({ phase: "attention", error: errorCode(error) })); });
   chrome.runtime.onStartup.addListener(() => { void resume().catch(error => status({ phase: "attention", error: errorCode(error) })); });
   chrome.runtime.onInstalled.addListener(() => { void resume().catch(error => status({ phase: "attention", error: errorCode(error) })); });
-  Object.defineProperty(globalThis, "CollectorAutomation", { value: Object.freeze({ start, pause, state, resume, ownedTab, retry, reset }) });
+   Object.defineProperty(globalThis, "CollectorAutomation", { value: Object.freeze({ start, pause, state, resume, ownedTab, retry, reset, diagnose, report }) });
 })();

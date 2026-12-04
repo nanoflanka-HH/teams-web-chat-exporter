@@ -50,6 +50,7 @@ main { padding: 0 20px 12px; }
 .steps [data-state="current"] .step-number { border-color: var(--accent); background: var(--accent-soft); }
 .steps [data-state="complete"] .step-number { border-color: var(--success); color: var(--success); background: var(--success-soft); }
 .context-panel { padding: 12px; border-radius: 9px; background: var(--soft); color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.evidence { margin-top: 10px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .context-fields { display: grid; grid-template-columns: 66px minmax(0, 1fr); gap: 7px 10px; margin: 0; }
 .context-fields dt { color: var(--muted); }
 .context-fields dd { margin: 0; color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }

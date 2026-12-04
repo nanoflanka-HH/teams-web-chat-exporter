@@ -63,7 +63,7 @@ test("all extension JavaScript parses and manifest excludes remote execution and
   assert.equal(manifest.update_url, undefined);
   assert.ok(manifest.content_security_policy.extension_pages.includes("connect-src 'none'"));
   assert.ok(!JSON.stringify(manifest).includes("<all_urls>"));
-  assert.deepEqual(manifest.content_scripts[0].js, ["policy.js","session.js","archive.js","dom.js","content.js","scanner.js"]);
+  assert.deepEqual(manifest.content_scripts[0].js, ["policy.js","diagnostics.js","session.js","archive.js","dom.js","content.js","scanner.js"]);
   assert.equal(manifest.content_scripts[0].world, "ISOLATED");
   for (const name of fs.readdirSync(directory).filter(name => /\.(js|html|css)$/.test(name))) {
     const source = fs.readFileSync(path.join(directory, name), "utf8");
@@ -257,9 +257,33 @@ function contentHarness(response) {
     CollectorSession: { account: () => account, token: async () => { tokenCalls++; return "synthetic"; } },
     fetch: async () => new Response(JSON.stringify(response), { headers: { "content-type": "application/json" } }) });
   load(ctx, "content.js");
-  return { invoke: command => new Promise(resolve => listener(command, { id: "test-extension" }, resolve)), tokenCalls: () => tokenCalls };
+  return { ctx, invoke: command => new Promise(resolve => listener(command, { id: "test-extension" }, resolve)), tokenCalls: () => tokenCalls };
 }
 
 test("content answers version ping without reading credentials", async()=>{ const h=contentHarness({}); const r=await h.invoke({type:"PING"}); assert.equal(r.ok,true); assert.equal(r.data.version,manifest.version); assert.equal(h.tokenCalls(),0); });
 test("content has no legacy message API command", async()=>{ const h=contentHarness({}); const r=await h.invoke({type:"READ",context:{account}}); assert.equal(r.ok,false); assert.equal(r.code,"UNKNOWN_COMMAND"); assert.equal(h.tokenCalls(),0); });
 test("direct AMS image is refused before attaching IC3 bearer", async()=>{const h=contentHarness({});const r=await h.invoke({type:"DOWNLOAD",context:{account,assetOrigins:[imageOrigin]},url:imageUrl});assert.equal(r.ok,false);assert.equal(r.code,"IMAGE_REGION_NOT_SUPPORTED");assert.equal(h.tokenCalls(),0);});
+
+test("read-only content diagnosis needs no download context, token, decryption or discovery", async () => {
+  const h = contentHarness({}); let probes = 0;
+  h.ctx.CollectorSession.account = () => assert.fail("Command must use the read-only probe, not download account guard");
+  h.ctx.CollectorSession.discover = () => assert.fail("No service discovery");
+  h.ctx.CollectorDom = { probe: () => { probes++; return { synthetic: true }; } };
+  const result = await h.invoke({ type: "DIAGNOSE" });
+  assert.equal(result.ok, true); assert.equal(result.data.version, manifest.version);
+  assert.equal(result.data.snapshot.synthetic, true); assert.equal(probes, 1); assert.equal(h.tokenCalls(), 0);
+});
+test("diagnosis and ping stay read-only during an attachment download without releasing its busy lock", async () => {
+  const h = contentHarness({}); let finishFetch;
+  h.ctx.CollectorDom = { probe: () => ({ synthetic: true }) };
+  h.ctx.fetch = () => new Promise(resolve => { finishFetch = resolve; });
+  const command = { type: "DOWNLOAD", context: { account, assetOrigins: ["https://synthetic.sharepoint.com"] }, url: "https://synthetic.sharepoint.com/file.pdf" };
+  const downloading = h.invoke(command);
+  for (let i = 0; i < 20 && !finishFetch; i++) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(typeof finishFetch, "function");
+  assert.equal((await h.invoke({ type: "DIAGNOSE" })).ok, true);
+  assert.equal((await h.invoke({ type: "PING" })).ok, true);
+  assert.equal((await h.invoke(command)).code, "BUSY");
+  finishFetch(new Response(new Uint8Array([1, 2]), { headers: { "content-type": "application/pdf" } }));
+  assert.equal((await downloading).ok, true); assert.equal(h.tokenCalls(), 1);
+});

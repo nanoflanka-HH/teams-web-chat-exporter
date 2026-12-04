@@ -1,6 +1,6 @@
 # Windows 工作助理：自動巡覽預覽版
 
-此 Fork 新增獨立的 [TeamsCollector 0.2.1](TeamsCollector/README.md)：直接巡覽 Teams 聊天畫面、自動本機匯出，並由 Windows 訊息匣自動匯入，選用 Ollama 本機摘要。載入 `TeamsCollector\extension`，不是下方原版擴充的打包成品；不需要 npm 或原版擴充。0.2.1 新增聊天入口／區段自動恢復、語意清單及無對話 ID 聊天列的驗證；桌面端維持 0.2.0。首次設定及下載見 [預覽版 Release](https://github.com/nanoflanka-HH/teams-web-chat-exporter/releases/tag/v0.2.1-preview)。
+此 Fork 新增獨立的 [TeamsCollector 0.2.2](TeamsCollector/README.md)：直接巡覽 Teams 聊天畫面、自動本機匯出，並由 Windows 訊息匣自動匯入，選用 Ollama 本機摘要。載入 `TeamsCollector\extension`，不是下方原版擴充的打包成品；不需要 npm 或原版擴充。0.2.2 新增本輪分階段證據、失敗自動唯讀診斷與去識別本機驗收報告；報告不包含聊天、姓名、帳號、網址或權杖，也不自動上傳。保留 0.2.1 的入口恢復及多版型辨識；桌面端維持 0.2.0。首次設定及下載見 [預覽版 Release](https://github.com/nanoflanka-HH/teams-web-chat-exporter/releases/tag/v0.2.2-preview)。
 
 目前以合成 Teams 頁面驗證，真實租用戶版型／模型仍待驗收；點開聊天可能標記已讀，不保證完整一年歷史。**瀏覽器仍為受限規則自動化，操作型 AI Agent 尚未實作；本機 AI 只做摘要。** 此為本機載入／GitHub 預覽發布，**未上架擴充商店**。原版原始碼保留供來源與比較，不代表已核准其所有外連或商店成品。
 

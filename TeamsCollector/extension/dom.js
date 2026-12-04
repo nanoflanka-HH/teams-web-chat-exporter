@@ -95,6 +95,34 @@
     return { matchingRows: document.querySelectorAll(rowSelector).length, semanticRows: listRoots().reduce((count, root) => count + root.querySelectorAll(semanticRowSelector).length, 0),
       identifiedRows: found.filter(row => conversationId(row)).length, trees: document.querySelectorAll('[role="tree"]').length, navigation: navigationButtons().length };
   }
+  function probe() {
+    const D = CollectorDiagnostics;
+    let session = null, conversation = "NOT_CHECKED", rowError = null;
+    try {
+      const account = CollectorSession.account();
+      try { CollectorSession.activeConversation(account); conversation = null; }
+      catch (error) { if (!(error instanceof P.Fault)) throw error; conversation = D.code(error.code); }
+    } catch (error) { if (!(error instanceof P.Fault)) throw error; session = D.code(error.code); }
+    let measured = { matchingRows: document.querySelectorAll(rowSelector).length, semanticRows: 0, identifiedRows: 0, trees: document.querySelectorAll('[role="tree"]').length, navigation: 0 };
+    try { measured = diagnostics(); }
+    catch (error) { if (!(error instanceof P.Fault)) throw error; rowError = D.code(error.code); }
+    const roleOf = node => D.roles.includes(node?.getAttribute("role")) ? node.getAttribute("role") : "other";
+    const histogram = nodes => {
+      const result = Object.fromEntries(D.roles.map(role => [role, 0]));
+      for (const node of nodes) result[roleOf(node)]++;
+      return result;
+    };
+    const candidates = [...new Set(document.querySelectorAll('nav, [role="navigation"], [role="tree"], [role="list"], [role="listbox"], [role="grid"], [role="tablist"], [data-tid*="chat-list"]'))];
+    const samples = candidates.slice(0, 12).map(node => ({ tag: D.tags.includes(node.tagName) ? node.tagName : "OTHER", role: roleOf(node), parentRole: roleOf(node.parentElement),
+      visible: visible(node), chatLabel: chatNames.has(nameOf(node)), hasId: node.hasAttribute("id"), hasTid: node.hasAttribute("data-tid"),
+      hasChatId: node.hasAttribute("data-conversation-id") || node.hasAttribute("data-chat-id"), hasItemId: node.hasAttribute("data-itemid"),
+      hasLabel: node.hasAttribute("aria-label") || node.hasAttribute("aria-labelledby"), expanded: ["true", "false"].includes(node.getAttribute("aria-expanded")) ? node.getAttribute("aria-expanded") : "absent",
+      scrollable: /auto|scroll/.test(getComputedStyle(node).overflowY) && node.clientHeight > 0, children: histogram(node.children) }));
+    return D.snapshot({ counts: measured, layout: { messageItems: document.querySelectorAll(itemSelector).length, messageBodies: document.querySelectorAll(messageSelector).length,
+      contents: document.querySelectorAll('[data-tid="message-body"], [id^="content-"]').length, authors: document.querySelectorAll('[data-tid="message-author-name"], [id^="author-"]').length,
+      timestamps: document.querySelectorAll('time, [data-tid="timestamp"], [data-tid="message-timestamp"]').length, frames: document.querySelectorAll('iframe').length },
+      roles: histogram(document.querySelectorAll('[role]')), session, conversation, rowError, samples, truncated: candidates.length > 12 });
+  }
   function rowKey(row) {
     const id = conversationId(row);
     if (id) return `conversation:${id}`;
@@ -155,24 +183,29 @@
   }
   function signature() { return items().map(item => item.getAttribute("data-mid") || item.querySelector("[data-mid]")?.getAttribute("data-mid") || item.id).join("|"); }
   async function waitForChat(id, account, before, previous, wasCurrent, signal) {
+    let matchedNavigation = false;
     for (let i = 0; i < 40; i++) {
       await sleep(300, signal);
       P.requireValue(CollectorSession.account() === account, "ACCOUNT_CHANGED");
       let active;
       try { active = CollectorSession.activeConversation(account); }
       catch (error) { if (!(error instanceof P.Fault) || !["OPEN_A_CHAT_FIRST", "CHAT_TYPE_NOT_SUPPORTED"].includes(error.code)) throw error; }
-      if (active && (!id || active === id) && (id || wasCurrent || active !== previous)
-        && !document.querySelector('[data-tid="chat-pane"] [aria-busy="true"]')
+      const matched = active && (!id || active === id) && (id || wasCurrent || active !== previous)
+        && !document.querySelector('[data-tid="chat-pane"] [aria-busy="true"]');
+      matchedNavigation = Boolean(matched);
+      if (matched
         && (wasCurrent || signature() !== before)) {
         await sleep(700, signal);
         if (CollectorSession.activeConversation(account) === active && items().length) return active;
       }
     }
-    throw new P.Fault("CHAT_NAVIGATION_NOT_CONFIRMED");
+    throw new P.Fault(matchedNavigation && !items().length ? "EMPTY_OR_UNSUPPORTED_MESSAGE_LAYOUT" : "CHAT_NAVIGATION_NOT_CONFIRMED");
   }
-  async function sweep({ emit, checkpoint, signal }) {
+  async function sweep({ emit, checkpoint, progress = async () => {}, signal }) {
     const account = CollectorSession.account();
+    await progress({ stage: "SESSION", account });
     const firstRows = await prepare(account, signal);
+    await progress({ stage: "LIST", account });
     let list = scroller(firstRows[0]);
     list.scrollTop = 0;
     await sleep(500, signal);
@@ -199,6 +232,7 @@
         id = await waitForChat(id, account, before, current, id ? current === id : selected, signal);
         if (visited.has(id)) continue;
         visited.add(id);
+        await progress({ stage: "NAVIGATION", account });
         P.requireValue(items().length, "EMPTY_OR_UNSUPPORTED_MESSAGE_LAYOUT");
         let pane = scroller(items()[0]);
         pane.scrollTop = pane.scrollHeight;
@@ -222,12 +256,14 @@
           idle = fresh.length ? 0 : idle + 1;
           if (idle >= 4 && pane.scrollTop <= 1) { exhausted = true; break; }
           if (step === depth) break;
+          await progress({ stage: "HISTORY", account });
           pane.scrollTop = Math.max(0, pane.scrollTop - Math.max(250, pane.clientHeight * .75));
           pane.dispatchEvent(new Event("scroll", { bubbles: true }));
           await sleep(850, signal);
           pane = scroller(items()[0]);
         }
         await checkpoint({ account, conversationId: id, depth, exhausted, warning: !exhausted && depth === 600 ? "HISTORY_SCAN_LIMIT" : "HISTORY_NOT_PROVEN_COMPLETE" });
+        await progress({ stage: "CHAT_COMPLETE", account });
         } catch (error) {
           if (!(error instanceof P.Fault) || !["CHAT_NAVIGATION_NOT_CONFIRMED", "EMPTY_OR_UNSUPPORTED_MESSAGE_LAYOUT", "MESSAGE_LAYOUT_NOT_SUPPORTED", "SCROLL_CONTAINER_NOT_SUPPORTED", "MESSAGE_TOO_LARGE", "SCAN_BATCH_TOO_LARGE"].includes(error.code)) throw error;
           errors.push({ conversationId: id, code: error.code });
@@ -243,5 +279,5 @@
     }
     throw new P.Fault("CHAT_LIST_SCAN_LIMIT");
   }
-  Object.defineProperty(globalThis, "CollectorDom", { value: Object.freeze({ conversationId, rows, messages, prepare, diagnostics, sweep }) });
+  Object.defineProperty(globalThis, "CollectorDom", { value: Object.freeze({ conversationId, rows, messages, prepare, diagnostics, probe, sweep }) });
 })();
